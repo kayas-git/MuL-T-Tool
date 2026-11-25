@@ -5,12 +5,16 @@ The board makes two waves (generator CH1 on A2, CH2 on D12), measures and
 sends packets (about 10 to 90 per second). This script only:
   1. finds the board's COM port,
   2. reads the packets (2 channels of samples + multimeter readings +
-     the generator's settings),
-  3. draws them: an oscilloscope screen, or big multimeter numbers, and
-     the generator's settings with its real frequency,
+     the generator's settings, or 8 logic channels in logic mode),
+  3. draws them: an oscilloscope screen, big multimeter numbers, or the
+     logic analyzer (logic_view.py), and the generator's settings with its
+     real frequency,
   4. sends the chosen sample rate (one byte), a generator channel's
-     settings ('G' + 12 bytes), a drawn wave shape ('W' + 102 bytes) and
-     CH2's phase + coupling ('P' + 4 bytes) to the board.
+     settings ('G' + 12 bytes), a drawn wave shape ('W' + 102 bytes),
+     CH2's phase + coupling ('P' + 4 bytes) and the logic analyzer
+     settings ('L' + 6 bytes) to the board.
+
+M switches scope -> multimeter -> logic analyzer -> scope.
 
 Extras: K shows two time + two voltage cursors (drag them with the mouse);
 press K again for "track" mode, where the voltage cursors follow the wave.
@@ -36,9 +40,13 @@ import pygame
 import serial
 from serial.tools import list_ports
 
+import logic_view
+
 BAUD = 4250000                # must match USART2 in the board's FuncGen.ioc
-START = b"\xA5\x5A"           # every packet starts with these 2 bytes
+START = b"\xA5\x5A"           # every scope packet starts with these 2 bytes
 HEADER = 54                   # bytes before the samples (see scope.c)
+LOGIC_START = b"\xA5\x5B"     # ... and every logic analyzer packet with these
+LOGIC_HEADER = 60             # the same 54 bytes + 6 about the trigger
 TIMER_HZ = 170_000_000        # TIM2 (frequency counter) and TIM7 count this fast
 
 # The generator (generator.h). The PC uses the same limits as the board.
@@ -104,23 +112,33 @@ def read_channel(buffer, offset, points):
             "points": points, "shape": shape}
 
 
+def find_start(buffer):
+    """Where the first packet starts: a scope packet (A5 5A) or a logic
+    packet (A5 5B), whichever comes first. -1 = none."""
+    found = [i for i in (buffer.find(START), buffer.find(LOGIC_START)) if i >= 0]
+    return min(found) if found else -1
+
+
 def read_packets(buffer):
     """Take all complete, good packets out of `buffer` (removing the bytes).
-    Each packet becomes a dict."""
+    Each packet becomes a dict. packet["logic"] tells which kind it is."""
     packets = []
     while True:
-        start = buffer.find(START)
+        start = find_start(buffer)
         if start < 0:
             del buffer[:-1]                 # keep a possible half start marker
             return packets
-        if len(buffer) - start < HEADER:
+        logic = buffer[start + 1] == LOGIC_START[1]
+        header = LOGIC_HEADER if logic else HEADER
+        if len(buffer) - start < header:
             del buffer[:start]
             return packets                  # wait for the rest
         rate, n, vdda_mv, period, high, continuity, counter, \
             points, phase, coupled = \
             struct.unpack_from("<IHHIIBBBHB", buffer, start + 2)
-        size = HEADER + 4 * n + 2
-        if n > 5000:                        # nonsense: not a real packet
+        # logic: 1 byte per sample; scope: 2 channels x 2 bytes per sample
+        size = header + (n if logic else 4 * n) + 2
+        if n > (logic_view.SAMPLES if logic else 5000):   # nonsense: not a real packet
             del buffer[:start + 1]
             continue
         if len(buffer) - start < size:
@@ -131,13 +149,10 @@ def read_packets(buffer):
         if sum(body) & 0xFFFF != checksum:
             del buffer[:start + 1]          # broken: look for the next start
             continue
-        samples = array.array("H", buffer[start + HEADER:start + size - 2])
-        volts = vdda_mv / 1000 / 4095       # one ADC step in volts
-        packets.append({
+        packet = {
+            "logic": logic,
             "rate": rate,
             "vdda": vdda_mv / 1000,
-            "ch": [[s * volts for s in samples[:n]],
-                   [s * volts for s in samples[n:]]],
             "freq": TIMER_HZ / period if period else 0.0,
             "duty": 100 * high / period if period else 0.0,
             "continuity": bool(continuity),
@@ -146,7 +161,16 @@ def read_packets(buffer):
             "gen": [read_channel(buffer, start + 24 + 15 * ch, points)
                     for ch in (0, 1)],
             "phase": phase, "coupled": coupled,
-        })
+        }
+        if logic:                           # 8 channels, 1 byte per sample
+            packet.update(logic_view.read_logic_extra(buffer, start))
+            packet["samples"] = bytes(buffer[start + header:start + size - 2])
+        else:
+            samples = array.array("H", buffer[start + HEADER:start + size - 2])
+            volts = vdda_mv / 1000 / 4095   # one ADC step in volts
+            packet["ch"] = [[s * volts for s in samples[:n]],
+                            [s * volts for s in samples[n:]]]
+        packets.append(packet)
         del buffer[:start + size]
 
 
@@ -309,7 +333,7 @@ class Window:
         self.link = link
         self.r_known = r_known              # known resistor for the Ω meter
         self.screen = pygame.display.set_mode((WIDTH, HEIGHT))
-        pygame.display.set_caption("NUCLEO function generator + scope + multimeter")
+        pygame.display.set_caption("NUCLEO function generator + scope + multimeter + logic analyzer")
         self.font = pygame.font.SysFont("consolas", 16)
         self.big = pygame.font.SysFont("consolas", 56, bold=True)
         self.small = pygame.font.SysFont("consolas", 14)
@@ -317,6 +341,8 @@ class Window:
         self.beep = make_beep()
         self.beeping = False
         self.meter_mode = False
+        self.logic_mode = False             # the logic analyzer (logic_view.py)
+        self.logic = logic_view.LogicAnalyzer(self, pygame.Rect(GX, GY, GW, GH), nice)
         self.rate_index = 5                 # 50 000 samples/s = 1 ms/div
         self.vdiv_index = 2                 # 0.5 V/div
         self.trigger_level = 1.6
@@ -492,6 +518,9 @@ class Window:
         if self.drawing is not None:
             self.draw_at(x, y)
             return
+        if self.logic_mode:
+            self.logic.mouse(event)         # the logic analyzer's cursors
+            return
         if self.cursor_mode == "off" or self.meter_mode:
             return
         if event.type == pygame.MOUSEBUTTONDOWN:
@@ -530,11 +559,16 @@ class Window:
         wave = WAVES[g["wave"]] if g else "?"
         on = ("ON" if g["on"] else "OFF") if g else "?"
         coupled = self.pair and self.pair["coupled"]
-        return [
+        mode = "logic" if self.logic_mode else "meter" if self.meter_mode else "scope"
+        sections = [
             ("Mode", [
-                ("Now: meter" if self.meter_mode else "Now: scope", "M", pygame.K_m),
+                (f"Now: {mode}", "M", pygame.K_m),
                 ("Paused" if self.paused else "Pause", "Space", pygame.K_SPACE),
-                ("Screenshot", "F12", pygame.K_F12)]),
+                ("Screenshot", "F12", pygame.K_F12)])]
+        if self.logic_mode:                 # the logic analyzer's own buttons
+            sections += self.logic.buttons()
+        else:
+            sections += [
             ("Scope", [
                 ("Time/div -", "Left", pygame.K_LEFT),
                 ("Time/div +", "Right", pygame.K_RIGHT),
@@ -551,7 +585,10 @@ class Window:
             ("View", [
                 (f"CH1 {'shown' if self.visible[0] else 'hidden'}", "1", pygame.K_1),
                 (f"CH2 {'shown' if self.visible[1] else 'hidden'}", "2", pygame.K_2),
-                (f"Cursors {self.cursor_mode}", "K", pygame.K_k)]),
+                (f"Cursors {self.cursor_mode}", "K", pygame.K_k)])]
+        if self.logic_mode:
+            return sections   # no generator buttons here (its keys still work)
+        return sections + [
             (f"Generator (editing CH{self.edit + 1})", [
                 (f"Edit CH{2 - self.edit}", "Y", pygame.K_y),
                 (f"Output {on}", "X", pygame.K_x),
@@ -612,6 +649,8 @@ class Window:
             self.draw_key(event)
             return
         k = event.key
+        if self.logic_mode and self.logic.key(k):
+            return                          # a logic analyzer key (logic_view.py)
         g = self.gen[self.edit] if self.gen else None   # the edited channel
         if k == pygame.K_d:                 # draw a wave, starting from the last one
             self.drawing = [float(v) for v in self.custom[self.edit]]
@@ -639,8 +678,15 @@ class Window:
             self.change_generator(freq=lower[-1] if lower else GEN_MIN_HZ)
         elif k in (pygame.K_f, pygame.K_a, pygame.K_o) and g:
             self.entry = (pygame.key.name(k).upper(), "")
-        elif k == pygame.K_m:
-            self.meter_mode = not self.meter_mode
+        elif k == pygame.K_m:               # scope -> meter -> logic -> scope
+            if self.logic_mode:
+                self.logic_mode = False
+                self.packet = None          # a logic packet has no scope samples
+            elif self.meter_mode:
+                self.meter_mode, self.logic_mode = False, True
+            else:
+                self.meter_mode = True
+            self.logic.send(self.logic_mode)
             self.send_rate()
         elif k == pygame.K_LEFT and self.rate_index < len(RATES) - 1:
             self.rate_index += 1            # faster sampling = less time/div
@@ -896,11 +942,17 @@ class Window:
         """The right-hand panel: mode, packets/s, supply, the buttons (each
         shows its keyboard key on the right), and the pins."""
         x, y = PANEL_X, GY
-        self.text("MULTIMETER" if self.meter_mode else "OSCILLOSCOPE", x, y, CH_COLORS[0])
+        title = ("LOGIC ANALYZER" if self.logic_mode else
+                 "MULTIMETER" if self.meter_mode else "OSCILLOSCOPE")
+        self.text(title, x, y, CH_COLORS[0])
         rate = len(self.packet_times) / 2
         vdda = f"   VDDA {p['vdda']:.3f} V" if p else ""
         self.text(f"packets/s: {rate:.0f}{vdda}", x, y + 22, GREY, self.small)
         y = self.draw_buttons(x, y + 46)
+        if self.logic_mode:                 # the wiring table instead of pins
+            self.logic.draw_wiring_table(x, y + 4)
+            self.text(WARNING, GX, HEIGHT - 26, RED)
+            return
         pins = ["Pins: A0 = CH1, volts, ohms  A1 = CH2",
                 "D3 = freq. counter  A3 = continuity",
                 "A2 = gen. CH1      D12 = gen. CH2",
@@ -938,16 +990,26 @@ class Window:
             for packet in read_packets(buffer):
                 self.packet_times.append(now)
                 self.check_generator(packet)
+                self.logic.check(packet, self.logic_mode)   # logic mode on/off right?
+                if packet["logic"]:
+                    if self.logic_mode:
+                        self.packet = packet        # (VDDA + generator lines)
+                        if not self.paused:
+                            self.logic.new_packet(packet)
+                    continue
                 expected = RATES[METER_RATE if self.meter_mode else self.rate_index]
                 if packet["rate"] != expected and now - self.rate_sent_ms > 1000:
                     self.send_rate()        # our rate byte got lost: again
-                if not self.paused and packet["rate"] == expected:
+                if not self.paused and packet["rate"] == expected \
+                        and not self.logic_mode:
                     self.new_packet(packet)
             self.packet_times = [t for t in self.packet_times if now - t < 2000]
 
             self.screen.fill(BLACK)
             if self.drawing is not None:
                 self.draw_canvas()
+            elif self.logic_mode:
+                self.logic.draw()
             elif self.meter_mode:
                 self.draw_meter(self.packet)
             else:

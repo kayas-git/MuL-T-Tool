@@ -63,6 +63,13 @@ trigger with Auto / Normal / Single. New: **automatic measurements** for
 each channel (Vpp, min, max, average, RMS, frequency) and **cursors** you
 drag with the mouse.
 
+**Logic analyzer** (8 digital inputs, PC0 … PC7): records all 8 at once,
+10 kS/s to 10 MS/s, 8192 samples, trigger on a rising / falling / any edge
+of one channel. The window **decodes UART, I2C and SPI** and writes the
+bytes in boxes under the traces. The board can also make **test traffic**
+(UART + I2C + SPI) on spare pins, so you can try it with jumper wires only.
+See [Logic analyzer](#logic-analyzer-m-m).
+
 ## Pins
 
 All of them are on the Arduino-style headers of the Nucleo.
@@ -77,6 +84,8 @@ All of them are on the Arduino-style headers of the Nucleo.
 | **A3**     | PB0      | Continuity probe (other probe: **GND**) |
 | 3V3        | –        | 3.3 V (only for the ohmmeter's known resistor) |
 | GND        | –        | Ground (several GND pins on the headers) |
+| A5, A4, CN7-35, CN7-37, D1, D0, CN10-4, D9 | PC0 … PC7 | Logic analyzer inputs ch0 … ch7 (see [Logic analyzer](#logic-analyzer-m-m)) |
+| D8, D15, D14, D5, D4, D10, D6 | PA9, PB8, PB9, PB4, PB5, PB6, PB10 | Logic analyzer test traffic outputs |
 
 LED LD2 blinks each time a packet goes to the PC: "I'm alive".
 
@@ -337,7 +346,7 @@ wave's voltage at t1 / t2, and ▼ / ▲ mark the max and min between them.)*
 
 | Key | Does |
 |-----|------|
-| **M** | Switch between oscilloscope and multimeter |
+| **M** | Switch: oscilloscope → multimeter → logic analyzer → oscilloscope |
 | ← / → | Time/div: faster / slower |
 | ↑ / ↓ | Volts/div: zoom in / out |
 | PgUp / PgDn | Trigger level ±0.1 V |
@@ -355,6 +364,113 @@ wave's voltage at t1 / t2, and ▼ / ▲ mark the max and min between them.)*
 Tip: for a nice picture, choose a time/div that shows 2 to 5 periods. For
 1 kHz that is 0.5 or 1 ms/div. Trigger level 1.6 V works with the default
 offset of 1.65 V.
+
+## Logic analyzer (M, M)
+
+A logic analyzer is like a scope for **digital** signals: it only asks
+"0 or 1?" on 8 wires at once, very fast, and can then read the bytes that
+travel on a bus (UART, I2C, SPI). Press **M** twice (scope → meter →
+logic). The scope, meter and both generator channels keep working.
+
+![Decoded UART: "Hello Mul-T 1"](docs/screenshot_logic_uart.png)
+
+Each trace is named after the signal it carries ("UART TX", "I2C SCL",
+…, small grey "ch0 A5" after it). A channel with no signal on it says
+"(unused)". In the right-hand panel, the **wiring table** shows, for each
+channel, the signal, the pin the board's test traffic sends it on and the
+pin you read it on. Both follow **I / J**: put a signal on another
+channel and the names and the table move with it.
+
+### Inputs
+
+| Channel | Nucleo pin | Chip pin |
+|---------|------------|----------|
+| ch0 | **A5** | PC0 |
+| ch1 | **A4** | PC1 |
+| ch2 | **CN7-35** (left morpho header) | PC2 |
+| ch3 | **CN7-37** (left morpho header) | PC3 |
+| ch4 | **D1** | PC4 |
+| ch5 | **D0** | PC5 |
+| ch6 | **CN10-4** (right morpho header) | PC6 |
+| ch7 | **D9** | PC7 |
+
+0 V = 0, 3.3 V = 1. **Only 0 … 3.3 V!** An unconnected input reads 0
+(a weak pull-down inside the chip). Connect the GND of the thing you
+measure to the Nucleo's GND.
+
+Note: D0/D1 are also the pins of the ST-LINK's serial port on some Nucleo
+boards. On the G474RE they are free (the PC link uses PA2/PA3), so they
+are fine as inputs.
+
+### Test traffic (N): try it with 7 jumper wires
+
+Press **N**: every 10 ms the board sends, on spare pins,
+- **UART** 115200 baud 8N1: `Hello Mul-T 0` … `Hello Mul-T 9` + CR LF,
+- **I2C** at 250 kHz: write `10` to address `42`, then read one byte
+  (`5A`) from it,
+- **SPI** mode 0 at 500 kHz: MOSI `9F 00 00 00` (a "read ID" command),
+  MISO answers `FF EF 40 18`.
+
+All three start together, so a trigger on one of them shows the others too.
+
+| Wire from (test output) | Signal | to (input) | Pin name |
+|-------------------------|--------|------------|----------|
+| **D8**  (PA9)  | UART TX | **A5** | ch0 |
+| **D15** (PB8)  | I2C SCL | **A4** | ch1 |
+| **D14** (PB9)  | I2C SDA | **D9** | ch7 |
+| **D5**  (PB4)  | SPI SCK | **D1** | ch4 |
+| **D4**  (PB5)  | SPI MOSI | **D0** | ch5 |
+| **D10** (PB6)  | SPI MISO | **CN7-35** | ch2 |
+| **D6**  (PB10) | SPI CS | **CN7-37** | ch3 |
+
+This is the window's starting channel assignment, so it decodes at once.
+(The test I2C has no pull-up resistors: the board drives both levels. A
+real I2C bus needs pull-ups, e.g. 4.7 kΩ to 3.3 V.)
+
+Then:
+1. **N** (test traffic on). The default trigger is a falling edge on ch0 =
+   the UART start bit.
+2. **→** to 200 µs/div and **PgDn** to 1 MS/s: the whole "Hello" line.
+3. **T** until "Trigger ch7" (SDA), **PgUp** to 10 MS/s, **←** to 20 µs/div:
+   the I2C transfer. **.** moves later in time: the SPI transfer.
+
+![Decoded I2C (and the start of SPI)](docs/screenshot_logic_i2c.png)
+
+![Decoded SPI: CS, SCK, MOSI, MISO](docs/screenshot_logic_spi.png)
+
+*(Real data: the board's test traffic, recorded by the board at 1 MS/s
+(UART) and 5 MS/s (I2C, SPI) with the generator running, read out over
+the debugger and drawn by the window's own code.)*
+
+### Keys in logic mode
+
+| Key | Does |
+|-----|------|
+| ← / → | Time/div: zoom in / out |
+| , / . | Move earlier / later in the recording |
+| PgUp / PgDn | Sample rate up / down (10 kS/s … 10 MS/s) |
+| E | Trigger edge: none → rising → falling → any |
+| T | Trigger channel ch0 … ch7 |
+| Tab / S | Trigger mode Auto / Normal / Single; arm Single |
+| I | Choose a signal: UART TX, I2C SCL, I2C SDA, SPI SCK, SPI MOSI, SPI MISO, SPI CS |
+| J | Put that signal on ch0 … ch7, or "off" |
+| B | UART baud rate (9600 … 921600) |
+| N | Test traffic on / off |
+| K | Two time cursors (drag them): Δt, 1/Δt, time from the trigger |
+| C | Clear the screen |
+| Space, F12, M | Pause, screenshot, next mode |
+
+The generator keys (G, [, ], F, A, O, Y, X, …) work in logic mode too.
+Their buttons are hidden here to make room for the wiring table; the
+generator lines under the traces still show what it does.
+
+What to choose:
+- The sample rate should be **at least 4×** the fastest signal (UART: 4 ×
+  baud; the window warns if it's too low). 10 MS/s is enough for SPI up to
+  about 2 MHz and fast I2C (400 kHz).
+- One recording is 8192 samples: 0.8 ms at 10 MS/s, 82 ms at 100 kS/s.
+- SPI is decoded as mode 0 (read on the rising SCK edge), most significant
+  bit first. CS is optional (unassigned = every 8 clocks are a byte).
 
 ## Measured on this board
 
@@ -407,6 +523,12 @@ measures it at start-up and scales the table to it.
 - The board forgets a drawn wave when it is reset (it starts with the
   4 stairs). The window notices and sends its drawing again when you
   choose "custom".
+- Logic analyzer: the board records 8192 samples, then sends them (about
+  20 ms), then records again. Something that happens while it sends is
+  missed. The trigger is looked for **after** recording, so a capture
+  without the edge shows "waiting for trigger" (Normal) or is shown anyway
+  (Auto).
+- Logic inputs are 0 … 3.3 V only. No level shifting for 5 V logic.
 
 ## Files
 
@@ -416,9 +538,12 @@ FUNCGEN/
 ├── HOW_IT_WORKS.md               the code, explained step by step
 ├── docs/screenshot.png           triangle on the scope (screenshot_sawtooth.png: sawtooth,
 │                                 screenshot_draw.png / screenshot_custom.png: a drawn wave,
-│                                 screenshot_dual.png: CH1 and CH2 90° apart)
+│                                 screenshot_dual.png: CH1 and CH2 90° apart,
+│                                 screenshot_logic_uart/i2c/spi.png: logic analyzer)
 ├── pc_app/
 │   ├── funcgen_window.py         the PC window (pygame): scope, meter, cursors, generator panel, drawing
+│   ├── logic_view.py             the logic analyzer screen: traces, zoom, cursors, keys
+│   ├── logic_decode.py           UART, I2C and SPI decoders
 │   └── requirements.txt
 └── FuncGen/                      STM32CubeIDE project
     ├── FuncGen.ioc               CubeMX settings (pins, ADCs, DACs, timers, DMA, UART)
@@ -426,6 +551,10 @@ FUNCGEN/
         ├── Src/main.c            generated; our lines are in USER CODE
         ├── Src/generator.c       NEW: 2 channels: table -> DMA -> DAC, timer maths, phase
         ├── Inc/generator.h       NEW: wave names and limits
-        ├── Src/scope.c           capture + measure + send; receives 'G', 'W' and 'P' commands
-        └── Inc/scope.h
+        ├── Src/scope.c           capture + measure + send; receives 'G', 'W', 'P' and 'L' commands
+        ├── Inc/scope.h
+        ├── Src/logic.c           NEW: logic analyzer: TIM4 + DMA copy GPIOC's inputs, trigger search
+        ├── Inc/logic.h
+        ├── Src/testtraffic.c     NEW: test UART (USART1) + I2C/SPI played by TIM16 + DMA
+        └── Inc/testtraffic.h
 ```

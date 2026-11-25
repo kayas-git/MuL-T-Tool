@@ -10,6 +10,8 @@ the SCOPE project and are explained at the end.
    and the second channel with its phase**
 4. `FuncGen/Core/Src/scope.c`: **receiving generator commands**, then measure and send
 5. `pc_app/funcgen_window.py`: **the generator panel**, then the scope window
+6. The logic analyzer: `logic.c`, `testtraffic.c`, `pc_app/logic_view.py`
+   and `pc_app/logic_decode.py`
 
 ## 1. CubeMX did most of the setup (`FuncGen.ioc`)
 
@@ -289,9 +291,10 @@ the `'P'`. If a byte
 is lost (an error), `HAL_UART_ErrorCallback()` forgets the half message and
 listens for single bytes again.
 
-**Adding a new message later** (for example for a logic analyzer mode):
-choose a new letter, give it a buffer and a `..._ready` flag, add one
-`else if` in the callback and one `if` in `apply_commands()`.
+**Adding a new message later**: choose a new letter, give it a buffer and
+a `..._ready` flag, add one `else if` in the callback and one `if` in
+`apply_commands()`. The logic analyzer's `'L'` (section 6) was added
+exactly like that.
 
 ### b) Send: `send_packet()`
 
@@ -442,6 +445,116 @@ packet. At 4 250 000 baud a packet takes about 9.5 ms.
 - In `mouse()` the button check comes first, and only for a mouse-down, so
   a click on a button never starts a cursor drag or draws on the wave, and
   dragging a cursor over the panel never presses a button.
+
+## 6. The logic analyzer
+
+Five new pieces: `logic.c` (record), `testtraffic.c` (example signals),
+the `'L'` message and logic packet in `scope.c`, and on the PC
+`logic_view.py` (screen) and `logic_decode.py` (decoders).
+
+New in CubeMX (`FuncGen.ioc`):
+
+| Block | Set to | Job |
+|-------|--------|-----|
+| PC0 … PC7 | GPIO input, pull-down, labels LA0 … LA7 | the 8 inputs |
+| **TIM4** | 170 MHz, ARR changed by `logic.c`, DMA request "Update" | the sample clock |
+| **DMA1 channel 5** | peripheral → memory, **byte**, memory increments, priority **very high** | copies GPIOC->IDR into `samples[]` |
+| USART1 (PA9 TX = D8) | 115200 baud | test UART |
+| PB4, PB5, PB6, PB8, PB9, PB10 | GPIO outputs, labels TEST_… | the pretend I2C + SPI bus |
+| TIM16 + DMA1 channel 6 | 1 MHz, memory → GPIOB->BSRR, word | plays the I2C + SPI table |
+| TIM15 | 100 Hz interrupt | starts the test traffic every 10 ms |
+
+### a) Sampling: a timer, the DMA and one register
+
+PC0 … PC7 are bits 0 … 7 of **one** register, `GPIOC->IDR`. Reading its
+lowest byte gives all 8 inputs at the same instant. The CPU could do that
+in a loop, but not at an exactly even pace, and not 10 million times a
+second. So `logic_capture()` lets the hardware do it:
+
+1. stop TIM4 and the DMA;
+2. ARR = 170 MHz / rate − 1 (10 MS/s → one sample every 17 clocks);
+3. `HAL_DMA_Start(GPIOC->IDR → samples[], 8192)`: the DMA always reads
+   the same address and writes to the next byte of `samples[]`;
+4. switch on the timer's DMA request and the timer;
+5. wait until the DMA's counter is 0 (or a new command arrives);
+6. stop everything again.
+
+The sample rate is exactly the timer's rate, so the time between samples
+is always the same. 10 MS/s is the top: the DMA also feeds both DACs, and
+very high priority keeps the logic samples on time.
+
+### b) The trigger: looked for afterwards
+
+A scope trigger waits for an edge **before** recording. Here it's simpler:
+record 8192 samples, then `logic_find_trigger()` walks through them from
+sample 1024 on (so there is always 1/8 "before the trigger" to see) and
+returns the first sample where the trigger channel changed the right way:
+rising (0 → 1), falling (1 → 0) or any. 0xFFFF means "not found". The PC
+puts that sample one division from the left of the screen, so a repeating
+signal stands still. Auto / Normal / Single then work like on the scope:
+show anyway / keep the old picture / freeze after the first hit.
+
+### c) The 'L' message and the logic packet
+
+`'L'`, on, rate index (0 … 9), trigger mode (0 none, 1 rising, 2 falling,
+3 any), trigger channel (0 … 7), test traffic on, check — 7 bytes, handled
+like `'G'`. While "on", `scope_run()` records logic samples instead of
+the ADCs and sends a **logic packet**: start marker `A5 5B` (the scope's is
+`A5 5A`), the same 54-byte header (so the generator panel keeps working),
+6 more bytes (trigger index, mode, channel, flags, rate index), 8192
+sample bytes and the checksum. The PC's `read_packets()` finds both
+kinds in the byte stream and tells them apart by the second marker byte.
+If the board does not do what the window wants (lost message, reset),
+`LogicAnalyzer.check()` sends `'L'` again, at most once a second.
+
+### d) Test traffic: a pretend bus
+
+The UART is real: USART1 sends `Hello Mul-T n` with
+`HAL_UART_Transmit_IT()`. For I2C and SPI the board would need a second
+chip to answer, so `testtraffic_init()` instead **builds a table** of pin
+levels, one entry per microsecond, playing both sides (the "device" ACKs
+and answers `5A`, the "flash chip" answers `FF EF 40 18`). TIM16 + DMA copy
+one entry per µs into `GPIOB->BSRR`. Writing bit n of BSRR sets pin n,
+bit n + 16 clears it, zeros change nothing: one write moves all six pins
+at once and leaves the rest of GPIOB alone. To a logic analyzer this looks
+exactly like real I2C and SPI.
+
+### e) The decoders (`logic_decode.py`), simply
+
+First `levels(samples, ch)` turns the bytes into a list of 0/1 for one
+channel. Each decoder returns boxes (first sample, last sample, signal,
+text) that `logic_view.py` draws under the trace.
+
+- **UART** (one wire, idle high). No clock: both sides agree on the baud
+  rate, so one bit lasts `rate / baud` samples. A falling edge is the
+  start bit. From there the decoder reads the line in the **middle** of
+  each of the next 8 bits (lowest bit first), then checks that the stop
+  bit is 1. If not, the baud rate is probably wrong: `?`. Reading in the
+  middle is why it needs at least ~4 samples per bit.
+- **I2C** (SCL clock + SDA data, both idle high). The rule: SDA only
+  changes while SCL is low. So SDA changing while SCL is **high** is
+  special: falling = **START (S)**, rising = **STOP (P)**. Between them,
+  every SCL rising edge reads one SDA bit, highest first. 8 bits make a
+  byte, the 9th is the answer: 0 = ACK ("got it"), 1 = NACK. The first byte
+  after a START is the address (7 bits) + R/W (last bit, 1 = read):
+  `0x84` → `addr 42 W`.
+- **SPI** (SCK, MOSI, MISO, CS). CS low = "this chip, listen". On each
+  rising SCK edge (mode 0) the decoder reads one bit from MOSI **and** one
+  from MISO, highest first; 8 edges = one byte each way. CS going high
+  throws away a half byte, CS going low starts a new transfer.
+
+### f) The screen (`logic_view.py`)
+
+`LogicAnalyzer` owns everything about the logic mode; `funcgen_window.py`
+only creates it, passes it keys, mouse events and packets in logic mode,
+and calls `draw()`. `prepare()` turns a new packet into traces and boxes at
+most 10 times a second (decoding 8192 samples takes a moment in Python).
+A trace is drawn edge by edge, not sample by sample, so zooming out over
+8192 samples stays fast. `wiring` maps each signal (UART, SCL, …) to a
+channel; I and J change it and the decoders run again at once. The trace
+names ("UART TX", "(unused)", …) and the wiring table in the right-hand
+panel (`draw_wiring_table()`, drawn there instead of the generator
+buttons) are both built from `wiring` every frame, so they always match.
 
 ## Things we learned the hard way
 

@@ -13,13 +13,19 @@
  *   - one byte 0..10: the new sample rate (an index into RATES[] below),
  *   - 'G' + 12 bytes: new settings for one generator channel,
  *   - 'W' + 102 bytes: a new custom wave shape for one channel,
- *   - 'P' + 4 bytes: channel 2's phase and coupling.
+ *   - 'P' + 4 bytes: channel 2's phase and coupling,
+ *   - 'L' + 6 bytes: logic analyzer settings (logic.c) and test traffic.
  * See HAL_UART_RxCpltCallback. Every "letter" message ends with a check
  * byte, so adding another one later is easy.
+ *
+ * In logic analyzer mode step 1 records the 8 logic inputs instead
+ * (logic.c) and step 4 sends a "logic packet" (see send_logic_packet).
  */
 #include "main.h"
 #include "scope.h"
 #include "generator.h"
+#include "logic.h"
+#include "testtraffic.h"
 
 extern ADC_HandleTypeDef hadc1, hadc2, hadc5;
 extern TIM_HandleTypeDef htim2, htim6;
@@ -61,7 +67,9 @@ static uint8_t rx_byte;                   /* last byte received from the PC */
 static uint8_t gen_command[12];           /* the 12 bytes after a 'G' */
 static uint8_t shape_command[GEN_POINTS + 2];   /* the 102 bytes after a 'W' */
 static uint8_t phase_command[4];          /* the 4 bytes after a 'P' */
-static volatile uint8_t receiving;        /* 'G', 'W' or 'P' while receiving its bytes, else 0 */
+static uint8_t logic_command[6];          /* the 6 bytes after an 'L' */
+static volatile uint8_t receiving;        /* 'G', 'W', 'P' or 'L' while receiving its bytes, else 0 */
+static volatile uint8_t logic_ready;      /* 1 = logic_command[] is complete */
 static volatile uint8_t gen_ready;        /* 1 = gen_command[] is complete */
 static volatile uint8_t shape_ready;      /* 1 = shape_command[] is complete */
 static volatile uint8_t phase_ready;      /* 1 = phase_command[] is complete */
@@ -101,6 +109,8 @@ void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
  *        on (1)  check
  *   'W'  ch (1)  100 shape points (1 byte each, 0 = bottom, 255 = top)  check
  *   'P'  phase in degrees (2)  coupled (1)  check
+ *   'L'  logic mode on (1)  rate index (1)  trigger mode (1)
+ *        trigger channel (1)  test traffic on (1)  check
  * check (1 byte) = the bytes between the letter and the check added up
  * (only the low 8 bits).
  * This runs in an interrupt, so it only stores the bytes. scope_run()
@@ -117,6 +127,8 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
     shape_ready = 1;        /* all bytes after 'W' have arrived */
   } else if (receiving == 'P') {
     phase_ready = 1;        /* all bytes after 'P' have arrived */
+  } else if (receiving == 'L') {
+    logic_ready = 1;        /* all bytes after 'L' have arrived */
   } else if (rx_byte == 'G') {
     receiving = 'G';        /* receive the next 12 bytes into gen_command[] */
     HAL_UART_Receive_IT(huart, gen_command, sizeof(gen_command));
@@ -128,6 +140,10 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
   } else if (rx_byte == 'P') {
     receiving = 'P';        /* receive the next 4 bytes into phase_command[] */
     HAL_UART_Receive_IT(huart, phase_command, sizeof(phase_command));
+    return;
+  } else if (rx_byte == 'L') {
+    receiving = 'L';        /* receive the next 6 bytes into logic_command[] */
+    HAL_UART_Receive_IT(huart, logic_command, sizeof(logic_command));
     return;
   } else if (rx_byte < RATE_COUNT) {
     rate_index = rx_byte;   /* the PC chose a new sample rate */
@@ -182,6 +198,13 @@ static void apply_commands(void)
     phase_ready = 0;
     if (copy_and_check(c, phase_command, sizeof(phase_command))) {
       generator_set_phase(get16(c), c[2]);
+    }
+  }
+  if (logic_ready) {
+    logic_ready = 0;
+    if (copy_and_check(c, logic_command, sizeof(logic_command))) {
+      logic_set(c);
+      testtraffic_enable(logic_settings()->test_on);
     }
   }
 }
@@ -287,6 +310,18 @@ static void read_frequency_counter(void)
  *  54  SAMPLES x 2 bytes  channel 1 (A0), 0..4095
  *      SAMPLES x 2 bytes  channel 2 (A1), 0..4095
  *  end 2 bytes  checksum: sum of all bytes after the start marker
+ *
+ * Logic packet (logic analyzer mode): the same 54-byte header, but the
+ * start marker is A5 5B, the rate is the logic sample rate and the number
+ * of samples is LOGIC_SAMPLES. Then:
+ *  54  2 bytes  trigger index: the sample with the trigger edge
+ *               (0xFFFF = not found or no trigger)
+ *  56  1 byte   trigger mode (logic.h)
+ *  57  1 byte   trigger channel 0..7
+ *  58  1 byte   flags: bit 0 = triggered, bit 1 = test traffic on
+ *  59  1 byte   rate index
+ *  60  LOGIC_SAMPLES bytes: one sample each, bit n = input PCn
+ *  end 2 bytes  checksum: sum of all bytes after the start marker
  */
 static void put16(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; }
 static void put32(uint8_t *p, uint32_t v) { put16(p, v); put16(p + 2, v >> 16); }
@@ -323,16 +358,16 @@ static uint16_t sum_bytes(const void *data, int length)
   return sum;
 }
 
-static void send_packet(uint32_t rate, uint32_t vdda_mv, uint8_t continuity)
+/* The 54-byte header that starts both kinds of packet. */
+static void make_header(uint8_t *header, uint8_t marker, uint32_t rate,
+                        uint32_t samples, uint32_t vdda_mv, uint8_t continuity)
 {
   static uint8_t counter;
-  uint8_t header[54];
-  uint8_t checksum[2];
 
   header[0] = 0xA5;
-  header[1] = 0x5A;
+  header[1] = marker;
   put32(header + 2, rate);
-  put16(header + 6, SAMPLES);
+  put16(header + 6, samples);
   put16(header + 8, vdda_mv);
   put32(header + 10, period_ticks);
   put32(header + 14, high_ticks);
@@ -343,6 +378,14 @@ static void send_packet(uint32_t rate, uint32_t vdda_mv, uint8_t continuity)
   header[23] = generator_coupled();
   put_channel(header + 24, 0);
   put_channel(header + 39, 1);
+}
+
+static void send_packet(uint32_t rate, uint32_t vdda_mv, uint8_t continuity)
+{
+  uint8_t header[54];
+  uint8_t checksum[2];
+
+  make_header(header, 0x5A, rate, SAMPLES, vdda_mv, continuity);
 
   /* The STM32 stores uint16_t low byte first, so ch1/ch2 can be sent as is. */
   uint16_t sum = sum_bytes(header + 2, sizeof(header) - 2)
@@ -355,13 +398,41 @@ static void send_packet(uint32_t rate, uint32_t vdda_mv, uint8_t continuity)
   HAL_UART_Transmit(&huart2, checksum, sizeof(checksum), 100);
 }
 
+static void send_logic_packet(uint32_t vdda_mv, uint8_t continuity)
+{
+  const LogicSettings *s = logic_settings();
+  uint8_t header[60];
+  uint8_t checksum[2];
+
+  make_header(header, 0x5B, logic_rate(), LOGIC_SAMPLES, vdda_mv, continuity);
+  uint16_t trigger = logic_find_trigger();
+  put16(header + 54, trigger);
+  header[56] = s->trig_mode;
+  header[57] = s->trig_ch;
+  header[58] = (trigger != LOGIC_NO_TRIGGER) | (s->test_on << 1);
+  header[59] = s->rate_index;
+
+  uint16_t sum = sum_bytes(header + 2, sizeof(header) - 2)
+               + sum_bytes(logic_buffer(), LOGIC_SAMPLES);
+  put16(checksum, sum);
+
+  HAL_UART_Transmit(&huart2, header, sizeof(header), 100);
+  HAL_UART_Transmit(&huart2, (uint8_t *)logic_buffer(), LOGIC_SAMPLES, 100);
+  HAL_UART_Transmit(&huart2, checksum, sizeof(checksum), 100);
+}
+
 /* ---------- the whole round ---------- */
 
 void scope_run(void)
 {
   apply_commands();         /* new generator settings or shape from the PC? */
+  int logic_mode = logic_settings()->on;
   uint8_t index = rate_index;
-  if (!capture(index)) {
+  if (logic_mode) {
+    if (!logic_capture(&logic_ready)) {
+      return;               /* new logic settings arrived: start again */
+    }
+  } else if (!capture(index)) {
     return;                 /* the PC changed the rate: start again */
   }
   uint32_t vdda_mv = scope_measure_vdda_mv();
@@ -370,6 +441,10 @@ void scope_run(void)
   uint8_t continuity =
       HAL_GPIO_ReadPin(CONTINUITY_GPIO_Port, CONTINUITY_Pin) == GPIO_PIN_RESET;
 
-  send_packet(RATES[index], vdda_mv, continuity);
+  if (logic_mode) {
+    send_logic_packet(vdda_mv, continuity);
+  } else {
+    send_packet(RATES[index], vdda_mv, continuity);
+  }
   HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);   /* blinks: "I am alive" */
 }
