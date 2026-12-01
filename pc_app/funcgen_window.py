@@ -903,40 +903,48 @@ class Window:
             self.text(label, GX + 20, GY + 5 + i * 95)
             self.text(value, GX + 20, GY + 25 + i * 95, color, self.big)
 
+    @staticmethod
+    def generator_line(ch, g, p):
+        """One line for one generator channel, e.g.
+        GEN CH1 (A2) ON  sine  1000 Hz  2.00 Vpp  offset 1.65 V
+        The real frequency (or phase) is only added when it is noticeably
+        different from what was asked for (the board can only make
+        170 MHz / whole numbers, and phase in steps of 3.6 degrees)."""
+        if ch == 1 and p["coupled"]:
+            # Same timer as CH1, so same frequency; the phase is real.
+            real = real_phase(p["phase"])
+            timing = f"coupled  phase {p['phase']}°"
+            if abs(real - p["phase"]) > 0.05:
+                timing += f" (real {real:.1f}°)"
+        else:
+            real = real_frequency(g)[0]
+            timing = f"{g['freq']} Hz"
+            if abs(real - g["freq"]) > 0.0005 * g["freq"]:     # more than 0.05 %
+                timing += f" (real {real:.6g} Hz)"
+        line = (f"GEN CH{ch + 1} ({GEN_PINS[ch]}) {'ON' if g['on'] else 'OFF'}  "
+                f"{WAVES[g['wave']]}  {timing}  {g['amp']:.2f} Vpp  "
+                f"offset {g['offset']:.2f} V")
+        low, high = g["offset"] - g["amp"] / 2, g["offset"] + g["amp"] / 2
+        if g["on"] and (low < 0 or high > p["vdda"]):
+            line += f"  CLIPPED (DAC: 0 .. {p['vdda']:.2f} V)"
+        return line
+
     def draw_generator(self, p):
-        """Under the screen: two lines per generator channel (settings, then
-        the real frequency and how it is made), and the typing prompt.
-        "<" marks the channel the generator keys change (Y)."""
+        """Under the screen: one line per generator channel, and the typing
+        prompt. "<" marks the channel the generator keys change (Y)."""
         x, y = GX, GY + GH + 72
         if p is None:
             return
-        for ch, g in enumerate(p["gen"]):
-            yc = y + 40 * ch
+        # logic mode: no generator lines (room for the decoded text), only
+        # the typing prompt, so F / A / O / P still work there
+        for ch, g in enumerate([] if self.logic_mode else p["gen"]):
             color = GEN_COLOR if g["on"] else GREY
-            low, high = g["offset"] - g["amp"] / 2, g["offset"] + g["amp"] / 2
-            clipped = ""
-            if g["on"] and (low < 0 or high > p["vdda"]):
-                clipped = f"  CLIPPED (DAC: 0 .. {p['vdda']:.2f} V)"
             edit = "  < Y" if ch == self.edit else ""
-            self.text(f"GEN CH{ch + 1} ({GEN_PINS[ch]}) {'ON ' if g['on'] else 'OFF'} "
-                      f"{WAVES[g['wave']].upper()}  {g['amp']:.2f} Vpp  offset "
-                      f"{g['offset']:.2f} V{clipped}{edit}", x, yc, color)
-            if ch == 1 and p["coupled"]:
-                # Same timer as CH1, so same frequency; the phase is real.
-                self.text(f"  coupled to CH1 (L)   phase {p['phase']} deg -> real "
-                          f"{real_phase(p['phase']):.1f} deg (steps of 3.6)",
-                          x, yc + 20, color)
-                continue
-            real, values_per_s = real_frequency(g)
-            error = 100 * (real - g["freq"]) / g["freq"]
-            phase = "   phase n/a (not coupled)" if ch == 1 else ""
-            self.text(f"  asked {g['freq']} Hz, real {real:.6g} Hz ({error:+.3f} %) "
-                      f"= 170 MHz/{g['psc'] + 1}/{g['arr'] + 1}/{g['points']}{phase}",
-                      x, yc + 20, color)
+            self.text(self.generator_line(ch, g, p) + edit, x, y + 20 * ch, color)
         if self.entry is not None:
             what, text = self.entry
             self.text(f"Type the {self.ENTRY_TEXT[what]}, Enter = OK, Esc = cancel:  "
-                      f"{text}_", x, y + 82, (255, 255, 0))
+                      f"{text}_", x, y + (82 if self.logic_mode else 46), (255, 255, 0))
 
     def draw_panel(self, p):
         """The right-hand panel: mode, packets/s, supply, the buttons (each

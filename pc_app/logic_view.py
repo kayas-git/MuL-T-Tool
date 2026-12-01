@@ -442,12 +442,9 @@ class LogicAnalyzer:
                  f"({self.nice(count / rate, 's')} recorded)  {trig}{status}"
                  f"{'  TEST TRAFFIC' if self.test_on else ''}"
                  f"{'  PAUSED' if win.paused else ''}", self.grid.x, y)
-        for i, line in enumerate(self.summary[:2]):
+        for i, line in enumerate(self.summary):     # UART, I2C, SPI lines
             win.text(line[:118], self.grid.x, y + 22 + 20 * i, BOX_COLORS[
                 "UART" if line.startswith("UART") else "I2C" if line.startswith("I2C") else "SPI"])
-        if len(self.summary) > 2:         # the third line goes at the very bottom
-            win.text(self.summary[2][:118], self.grid.x, win.screen.get_height() - 48,
-                     BOX_COLORS["SPI"])
 
     def draw_wiring_table(self, x, y):
         """The wiring table in the right-hand panel: one row per channel,

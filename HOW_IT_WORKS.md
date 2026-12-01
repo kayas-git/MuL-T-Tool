@@ -221,7 +221,8 @@ frequency.)
 **Not coupled**: `choose_dac2_trigger()` switches DAC2 to **TIM3**, which
 gets CH2's own PSC / ARR from `choose_timer(1)` and is started too. Now CH2
 has its own frequency, and its table is not turned (a fixed phase between
-two different frequencies means nothing, so the PC shows "phase n/a"). A
+two different frequencies means nothing, so the PC shows its frequency
+instead of a phase). A
 DAC only accepts a new trigger while it is stopped, which is why this
 happens inside `restart_all()`. It uses the same settings as CubeMX's
 `MX_DAC2_Init()`, except the trigger.

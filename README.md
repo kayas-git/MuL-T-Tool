@@ -222,18 +222,19 @@ marks the one the keys change)
 | **R** | Align: restart both channels together |
 | Esc | While typing: cancel. Backspace deletes a digit |
 
-Out-of-range numbers are set to the nearest limit. The panel shows:
+Out-of-range numbers are set to the nearest limit. Under the screen, one
+line per channel:
 
 ```
-GEN CH1 (A2) ON  TRIANGLE  2.50 Vpp  offset 1.65 V
-  asked 500 Hz, real 500 Hz (+0.000 %) = 170 MHz/1/3400/100
-GEN CH2 (D12) ON  SINE  2.00 Vpp  offset 1.65 V  < Y
-  coupled to CH1 (L)   phase 90 deg -> real 90.0 deg (steps of 3.6)
+GEN CH1 (A2) ON  triangle  500 Hz  2.50 Vpp  offset 1.65 V
+GEN CH2 (D12) ON  sine  coupled  phase 90°  2.00 Vpp  offset 1.65 V  < Y
 ```
 
-The last number in "170 MHz/1/3400/100" is the table size; the others are
-PSC + 1 and ARR + 1 (see the formula above). While CH2 is coupled, its
-frequency is CH1's, so its line shows the phase instead.
+While CH2 is coupled, its frequency is CH1's, so its line shows the phase
+instead. The board can only make some frequencies exactly (see the formula
+above); when the real one differs by more than 0.05 % it is added in
+brackets, e.g. `7000 Hz (real 6995.88 Hz)`. The same goes for a phase that
+is not a multiple of 3.6°: `phase 45° (real 46.8°)`.
 
 A new setting is used at the start of the board's next capture. At slow
 time/div (50 ms/div) that can take up to a second.
@@ -256,12 +257,12 @@ always has exactly CH1's frequency (its own frequency setting is kept for
 later, but not used). Now **P** can shift CH2: its table simply starts
 somewhere else. With 90°, CH2 starts at point 25 of its 100 (90 / 360 × 100
 = 25). One point = 360° / 100 = **3.6°**, so the phase is rounded to the
-nearest 3.6° (45° becomes 46.8°; the window shows the real value). This is
+nearest 3.6° (45° becomes 46.8°; the window shows "(real 46.8°)"). This is
 how real two-channel generators work too.
 
 **Not coupled**: CH2 has its own timer and frequency. Two different
 frequencies keep sliding past each other, so a phase means nothing: the
-window shows "phase n/a". Even two "equal" frequencies drift a little.
+window shows CH2's own frequency instead. Even two "equal" frequencies drift a little.
 
 **R** (align) restarts both channels at the same moment. Any change to
 either channel does that too, so CH1 hiccups briefly when you change CH2.
@@ -461,8 +462,9 @@ the debugger and drawn by the window's own code.)*
 | Space, F12, M | Pause, screenshot, next mode |
 
 The generator keys (G, [, ], F, A, O, Y, X, …) work in logic mode too.
-Their buttons are hidden here to make room for the wiring table; the
-generator lines under the traces still show what it does.
+Their buttons and the generator status lines are hidden here, to make
+room for the wiring table and the decoded text; M back to the scope shows
+them again.
 
 What to choose:
 - The sample rate should be **at least 4×** the fastest signal (UART: 4 ×
