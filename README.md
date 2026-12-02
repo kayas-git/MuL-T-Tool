@@ -373,10 +373,12 @@ A logic analyzer is like a scope for **digital** signals: it only asks
 travel on a bus (UART, I2C, SPI). Press **M** twice (scope → meter →
 logic). The scope, meter and both generator channels keep working.
 
-![Decoded UART: "Hello Mul-T 1"](docs/screenshot_logic_uart.png)
+![Decoded UART: "Hello Mul-T 3", with the data table (V) under the traces](docs/screenshot_logic_uart.png)
 
-Each trace is named after the signal it carries ("UART TX", "I2C SCL",
-…, small grey "ch0 A5" after it). A channel with no signal on it says
+Each channel has its own colour (ch0 light grey, ch1 brown, ch2 pink, ch3
+orange, ch4 yellow, ch5 green, ch6 blue, ch7 purple), used for its trace
+and its name. Each trace is named after the signal it carries ("UART TX", "I2C SCL",
+…, small grey "ch0 A5" after it, and "trig" on the trigger channel). A channel with no signal on it says
 "(unused)". In the right-hand panel, the **wiring table** shows, for each
 channel, the signal, the pin the board's test traffic sends it on and the
 pin you read it on. Both follow **I / J**: put a signal on another
@@ -431,17 +433,127 @@ real I2C bus needs pull-ups, e.g. 4.7 kΩ to 3.3 V.)
 Then:
 1. **N** (test traffic on). The default trigger is a falling edge on ch0 =
    the UART start bit.
-2. **→** to 200 µs/div and **PgDn** to 1 MS/s: the whole "Hello" line.
+2. **→** to 200 µs/div (the window starts at 1 MS/s): the whole "Hello" line.
 3. **T** until "Trigger ch7" (SDA), **PgUp** to 10 MS/s, **←** to 20 µs/div:
    the I2C transfer. **.** moves later in time: the SPI transfer.
 
-![Decoded I2C (and the start of SPI)](docs/screenshot_logic_i2c.png)
+![Decoded I2C (and the start of SPI), measuring SCL (U)](docs/screenshot_logic_i2c.png)
 
-![Decoded SPI: CS, SCK, MOSI, MISO](docs/screenshot_logic_spi.png)
+![Decoded SPI: CS, SCK, MOSI, MISO, measuring SCK (U)](docs/screenshot_logic_spi.png)
 
-*(Real data: the board's test traffic, recorded by the board at 1 MS/s
-(UART) and 5 MS/s (I2C, SPI) with the generator running, read out over
-the debugger and drawn by the window's own code.)*
+![The data table (V) with I2C and SPI rows; the clicked row is framed](docs/screenshot_logic_table.png)
+
+*(Real data: the board's test traffic, recorded by the board at 500 kS/s
+(UART) and 2 MS/s (I2C, SPI) with the generator running, read out over
+the debugger and drawn by the window's own code. These recordings were
+4096 samples long, half of a normal one, so "recorded" shows half the
+usual time. UART was recorded separately from I2C/SPI.)*
+
+### Zoom, pan, data table and measurements
+
+Like on a PC logic analyzer program:
+
+- **Mouse wheel** over the traces zooms in / out **around the mouse
+  pointer** (the moment under the pointer stays put). **Drag** with the
+  left button to slide through the recording. With the cursors on (K),
+  grabbing a cursor line moves that cursor; dragging anywhere else still
+  slides the picture. ← / → and , / . still work.
+- **V** (button "Data table") shows every decoded item in a list under the
+  traces (the traces get a bit shorter). Each row has a **time** (from the
+  trigger, or from the start of the recording if there is no trigger) and:
+
+  | Column | UART | I2C | SPI |
+  |--------|------|-----|-----|
+  | Event | byte | start, address, data, stop | CS low, byte |
+  | Value (hex) | the byte | the address / data byte | `MOSI 9F  MISO FF` |
+  | Info | the character, e.g. `'H'` | read/write, ACK/NACK | |
+
+  Scroll with the mouse wheel over the table or **↑ / ↓**. **Click a row**
+  and the view jumps to it (the row gets a frame).
+- **W** (button "Export CSV") saves the list as a CSV file (Excel,
+  LibreOffice, any text editor) in `pc_app/captures/`, named after the
+  date and time, e.g. `logic_20260115_143012.csv`. The window shows the
+  file name for a few seconds. Columns: time in seconds, sample number,
+  protocol, event, value (hex), info. Tip: **Space** (pause) or **S**
+  (single) first, so the list doesn't change while you look at it.
+- **U** (button "Measure") picks a channel to measure: ch0 → … → ch7 →
+  off. The line under the traces shows its frequency, period, duty cycle,
+  high and low time and the number of edges in the recording. The times
+  are the *typical* (median) values over the whole recording, so one
+  long gap (e.g. between two I2C transfers) doesn't spoil them. "-" means
+  there are not enough edges to tell (a steady line, or only 1 or 2 edges).
+
+### Time ruler and hover pop-up
+
+- **Time ruler.** The vertical grid lines (dashed) are glued to *time*, not to the
+  screen: when you zoom or drag they move with the traces. Solid lines
+  separate the channels. Traces are thin 1-pixel lines. There is one
+  line per division (1-2-5 steps, e.g. every 2 µs or 5 ms), with small
+  ticks in between. The label on top of each line is the time **from the
+  trigger** (white **0**), negative before it, e.g. `-10 us  0  +10 us`.
+  Without a trigger, 0 is the start of the recording.
+- **Hover pop-up.** Hold the mouse still over a trace (no button pressed).
+  For the pulse under the pointer (dark grey arrows):
+  - an arrow **above** the trace shows the **width** of that pulse
+    (from the edge before the pointer to the edge after it),
+  - an arrow **below** shows the **period** (to the next edge going the
+    same way),
+  - a small box shows the signal name, width (high or low), period,
+    frequency (1 / period) and duty cycle (high time / period).
+
+  "-" means it can't be measured there: a steady line, or a pulse cut off
+  by the start or end of the recording. The pop-up hides while you drag.
+
+![Hovering over SPI SCK: 1 µs high pulse, 2 µs period, 500 kHz, 50 %; the time ruler on top](docs/screenshot_logic_hover.png)
+
+### Showing fewer channels (Digital boxes, Fit rows)
+
+At the top of the panel, under **Digital**, there is one small box per
+channel, 0 … 7, in that channel's colour. A filled box = the channel is
+shown, an empty outline = hidden. Click a box (or press its number key
+0 … 7) to show or hide that channel; the lanes below it move up. **All**
+(Home) shows every channel, **Clear** (End) hides them all. A hidden
+channel is still recorded and decoded: its bytes stay in the decoded text
+and in the data table, only its lane is gone.
+
+**Fit rows** (Z) makes the shown lanes share the whole trace area, so with
+only 2 channels on, each one is 4 times as tall. With Fit rows off, every
+lane keeps its normal height and the space under the last one stays empty.
+In every lane the trace uses the whole height: high is just under the
+channel name and low just above the strip for the decoded boxes, so a
+big lane gives a big, easy-to-read trace.
+
+![Only I2C SCL and SDA shown (boxes 1 and 7), Fit rows on: two big lanes](docs/screenshot_logic_fit.png)
+
+### Timer mode (H): record for a number of seconds
+
+A normal capture is short (8192 samples). In **timer mode** the board
+records **without stopping** for as long as you ask, then the window shows
+the whole recording; zoom, drag, decode, the data table, CSV and the hover
+pop-up all work on it, like on a normal capture.
+
+1. Choose the sample rate first (**PgUp / PgDn**, at most **5 MS/s** in
+   timer mode).
+2. Press **H** (or the "Timer record" button), type the seconds (for example
+   `2.5`, up to **60 s**) and press Enter.
+3. The screen shows "Recording... 1.2 s of 2.5 s". **H** again stops early and shows
+   what was recorded so far.
+4. **C** (clear) or **Tab / S** go back to the normal, live captures, with
+   the time/div you had before the recording and time 0 (the trigger) in
+   view again. Changing a live setting (PgUp / PgDn, E, T, N) or leaving
+   logic mode (M) does the same.
+
+![A 1.5 s timer recording of the test traffic at 2 MS/s: one burst every 10 ms](docs/screenshot_logic_timer.png)
+
+The board doesn't send every sample (1 MS/s for 10 s would be 10 million
+bytes, far too much for the USB link). It sends only **how long the
+inputs stayed the same** ("0x5F for 1234 samples, then 0x5D for 3
+samples, …"). That is small as long as the signals don't change too often.
+If they change too often for the link, the board can't keep up and the
+window says **"OVERFLOW: too many edges … lower the sample rate"** and
+shows only the part before the data was lost; it never shows wrong data.
+The test traffic records fine at 1 MS/s and 2 MS/s, and at 5 MS/s for a
+few seconds.
 
 ### Keys in logic mode
 
@@ -449,15 +561,25 @@ the debugger and drawn by the window's own code.)*
 |-----|------|
 | ← / → | Time/div: zoom in / out |
 | , / . | Move earlier / later in the recording |
-| PgUp / PgDn | Sample rate up / down (10 kS/s … 10 MS/s) |
+| PgUp / PgDn | Sample rate up / down (10 kS/s … 10 MS/s, starts at 1 MS/s) |
 | E | Trigger edge: none → rising → falling → any |
 | T | Trigger channel ch0 … ch7 |
 | Tab / S | Trigger mode Auto / Normal / Single; arm Single |
+| H | Timer mode: type the seconds to record (up to 60 s); while recording: stop |
 | I | Choose a signal: UART TX, I2C SCL, I2C SDA, SPI SCK, SPI MOSI, SPI MISO, SPI CS |
 | J | Put that signal on ch0 … ch7, or "off" |
 | B | UART baud rate (9600 … 921600) |
 | N | Test traffic on / off |
 | K | Two time cursors (drag them): Δt, 1/Δt, time from the trigger |
+| Mouse wheel / drag | Zoom around the pointer / slide through the recording |
+| Mouse over a trace | Pop-up: pulse width, period, frequency, duty |
+| V | Data table of the decoded items on / off |
+| ↑ / ↓ (or wheel over the table) | Scroll the data table; click a row = go there |
+| W | Save the data table as a CSV file in `pc_app/captures/` |
+| U | Measure a channel: ch0 … ch7, off |
+| 0 … 7 (or click a Digital box) | Show / hide that channel |
+| Home / End | Digital **All** (show every channel) / **Clear** (hide them all) |
+| Z | Fit rows: the shown lanes fill the whole height |
 | C | Clear the screen |
 | Space, F12, M | Pause, screenshot, next mode |
 
@@ -471,6 +593,7 @@ What to choose:
   baud; the window warns if it's too low). 10 MS/s is enough for SPI up to
   about 2 MHz and fast I2C (400 kHz).
 - One recording is 8192 samples: 0.8 ms at 10 MS/s, 82 ms at 100 kS/s.
+  Longer: timer mode (H).
 - SPI is decoded as mode 0 (read on the rising SCK edge), most significant
   bit first. CS is optional (unassigned = every 8 clocks are a byte).
 
@@ -529,7 +652,8 @@ measures it at start-up and scales the table to it.
   20 ms), then records again. Something that happens while it sends is
   missed. The trigger is looked for **after** recording, so a capture
   without the edge shows "waiting for trigger" (Normal) or is shown anyway
-  (Auto).
+  (Auto). Timer mode (H) records without gaps, up to 60 s at up to
+  5 MS/s, as long as the signals don't change too often for the link.
 - Logic inputs are 0 … 3.3 V only. No level shifting for 5 V logic.
 
 ## Files
@@ -541,12 +665,13 @@ FUNCGEN/
 ├── docs/screenshot.png           triangle on the scope (screenshot_sawtooth.png: sawtooth,
 │                                 screenshot_draw.png / screenshot_custom.png: a drawn wave,
 │                                 screenshot_dual.png: CH1 and CH2 90° apart,
-│                                 screenshot_logic_uart/i2c/spi.png: logic analyzer)
+│                                 screenshot_logic_uart/i2c/spi/table/hover/fit/timer.png: logic analyzer)
 ├── pc_app/
 │   ├── funcgen_window.py         the PC window (pygame): scope, meter, cursors, generator panel, drawing
-│   ├── logic_view.py             the logic analyzer screen: traces, zoom, cursors, keys
+│   ├── logic_view.py             the logic analyzer screen: traces, zoom/pan, cursors, data table, CSV, measurements, keys
 │   ├── logic_decode.py           UART, I2C and SPI decoders
-│   └── requirements.txt
+│   ├── requirements.txt
+│   └── captures/                 CSV files saved with W in logic mode (not in git)
 └── FuncGen/                      STM32CubeIDE project
     ├── FuncGen.ioc               CubeMX settings (pins, ADCs, DACs, timers, DMA, UART)
     └── Core/

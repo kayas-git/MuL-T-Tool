@@ -102,3 +102,154 @@ uint16_t logic_find_trigger(void)
   }
   return LOGIC_NO_TRIGGER;
 }
+
+/* ---------- timer mode: record for a while, streamed to the PC ----------
+ *
+ * A normal capture is only LOGIC_SAMPLES (8192) samples: at 1 MS/s that
+ * is 8 ms. To record for seconds we:
+ *   1. let the DMA go round and round samples[] ("circular" mode): after
+ *      the last place it starts again at the first. samples[] is now a
+ *      "ring" that always holds the newest 8192 samples.
+ *   2. read the new samples out of the ring with the CPU, before the DMA
+ *      comes round again and writes over them,
+ *   3. squeeze them: digital signals stay the same for a long time, so
+ *      instead of "0F 0F 0F 0F 0F 0E 0E" we send "0F five times, 0E two
+ *      times". One such (value, count) pair is a "run", 3 bytes. A count
+ *      is at most 65535; a longer quiet time is simply two runs.
+ *      This is called run-length encoding.
+ *   4. send the runs to the PC in small packets while recording goes on.
+ * If the inputs change too often, there are more runs than the USB link
+ * can carry. Then the CPU falls behind, the DMA writes over samples we did
+ * not read yet, and we stop and tell the PC (RECORD_OVERFLOW) instead of
+ * sending wrong data.
+ */
+#define RING_MASK (LOGIC_SAMPLES - 1)   /* LOGIC_SAMPLES is a power of 2 */
+#define OUT_MAX 1500                    /* bytes of runs per packet (500 runs) */
+#define LINK_BYTES 425000UL             /* USART2 sends about this many bytes/s */
+#define SEND_MS 100                     /* send at least every 100 ms */
+
+static volatile uint32_t laps;          /* +1 each time the DMA went round */
+static uint8_t out[OUT_MAX + 3];        /* runs waiting to be sent */
+
+static void lap_done(DMA_HandleTypeDef *hdma)
+{
+  (void)hdma;
+  laps++;                               /* (an interrupt: the DMA wrapped) */
+}
+
+/* How many samples the DMA has written since the start, in total. */
+static uint32_t samples_written(void)
+{
+  uint32_t l, left;
+  do {                                  /* read both without the interrupt */
+    l = laps;                           /* changing laps in between */
+    left = __HAL_DMA_GET_COUNTER(&hdma_tim4_up);
+  } while (l != laps);
+  return l * LOGIC_SAMPLES + (LOGIC_SAMPLES - left);
+}
+
+/* Stop TIM4 and the DMA, and set the DMA's mode (normal or circular). */
+static void dma_mode(uint32_t mode)
+{
+  __HAL_TIM_DISABLE(&htim4);
+  __HAL_TIM_DISABLE_DMA(&htim4, TIM_DMA_UPDATE);
+  HAL_DMA_Abort(&hdma_tim4_up);
+  hdma_tim4_up.Init.Mode = mode;
+  HAL_DMA_Init(&hdma_tim4_up);
+}
+
+/* (optimize("O2"): the compiler makes this one function fast even in the
+ * Debug build, so the CPU keeps up with the fast sample rates.) */
+__attribute__((optimize("O2")))
+void logic_record(uint32_t duration_ms, int (*stop)(void), LogicSendFn send)
+{
+  if (duration_ms > LOGIC_MAX_RECORD_MS) {
+    duration_ms = LOGIC_MAX_RECORD_MS;
+  }
+  uint32_t wanted = (uint64_t)logic_rate() * duration_ms / 1000;
+  uint32_t done = 0;        /* samples read out of the ring so far */
+  uint8_t value = 0;        /* the run being counted: its value ... */
+  uint32_t run = 0;         /* ... and how many samples long it is */
+  int length = 0;           /* bytes waiting in out[] */
+  uint8_t flags = 0;
+  uint16_t number = 0;      /* packet number */
+  uint32_t last_send = HAL_GetTick();
+  const volatile uint8_t *ring = samples;   /* (volatile: the DMA changes it) */
+
+  /* Sending waits until the bytes are out, and meanwhile nobody reads
+   * the ring. So a packet must be short enough to go out while the DMA
+   * fills only half of the ring: at 1 MS/s that is 1500 bytes, at
+   * 10 MS/s only about 170. */
+  uint32_t limit = (uint64_t)LINK_BYTES * (LOGIC_SAMPLES / 2) / logic_rate();
+  if (limit > OUT_MAX) {
+    limit = OUT_MAX;
+  }
+  limit -= limit % 3;       /* whole runs */
+
+  /* start: like logic_capture(), but circular and with an interrupt at
+   * every wrap-around (it counts the laps) */
+  dma_mode(DMA_CIRCULAR);
+  hdma_tim4_up.XferCpltCallback = lap_done;
+  hdma_tim4_up.XferHalfCpltCallback = NULL;   /* (no half-way interrupt) */
+  laps = 0;
+  __HAL_TIM_SET_AUTORELOAD(&htim4, TIM4_CLOCK / logic_rate() - 1);
+  __HAL_TIM_SET_COUNTER(&htim4, 0);
+  HAL_DMA_Start_IT(&hdma_tim4_up, (uint32_t)&GPIOC->IDR, (uint32_t)samples,
+                   LOGIC_SAMPLES);
+  __HAL_TIM_ENABLE_DMA(&htim4, TIM_DMA_UPDATE);
+  __HAL_TIM_ENABLE(&htim4);
+
+  while (done < wanted) {
+    if (stop()) {
+      flags |= RECORD_STOPPED;
+      break;
+    }
+    /* the new samples: from `done` up to what the DMA has written, but
+     * not more than out[] has room for (each sample adds at most 1 run) */
+    uint32_t from = done;
+    uint32_t end = samples_written();
+    if (end > wanted) {
+      end = wanted;
+    }
+    uint32_t room = (limit - length) / 3;
+    if ((int32_t)(end - done) > (int32_t)room) {
+      end = done + room;
+    }
+    for (; (int32_t)(end - done) > 0; done++) {
+      uint8_t b = ring[done & RING_MASK];
+      if (b == value && run < 0xFFFF) {
+        run++;                        /* the same as before: count it */
+        continue;
+      }
+      if (run > 0) {                  /* something changed: store the run */
+        out[length] = value;
+        out[length + 1] = run & 0xFF;
+        out[length + 2] = run >> 8;
+        length += 3;
+      }
+      value = b;                      /* and start counting the new one */
+      run = 1;
+    }
+    /* Did the DMA come round and overwrite a sample before we read it?
+     * Sample `from` is overwritten by sample number from + LOGIC_SAMPLES. */
+    if ((int32_t)(samples_written() - from) > LOGIC_SAMPLES) {
+      flags |= RECORD_OVERFLOW;
+      break;
+    }
+    if (length + 3 > (int)limit || HAL_GetTick() - last_send >= SEND_MS) {
+      send(out, length, flags, done, number++);   /* (empty = "still busy") */
+      length = 0;
+      last_send = HAL_GetTick();
+    }
+  }
+
+  /* the end: stop the DMA, put it back to normal mode for logic_capture() */
+  dma_mode(DMA_NORMAL);
+  if (run > 0) {                      /* the last run */
+    out[length] = value;
+    out[length + 1] = run & 0xFF;
+    out[length + 2] = run >> 8;
+    length += 3;
+  }
+  send(out, length, flags | RECORD_LAST, done, number);
+}

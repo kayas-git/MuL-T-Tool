@@ -47,6 +47,8 @@ START = b"\xA5\x5A"           # every scope packet starts with these 2 bytes
 HEADER = 54                   # bytes before the samples (see scope.c)
 LOGIC_START = b"\xA5\x5B"     # ... and every logic analyzer packet with these
 LOGIC_HEADER = 60             # the same 54 bytes + 6 about the trigger
+RECORD_START = b"\xA5\x5C"    # ... and every timer-mode record packet with these
+RECORD_HEADER = 12            # its own short header (see scope.c)
 TIMER_HZ = 170_000_000        # TIM2 (frequency counter) and TIM7 count this fast
 
 # The generator (generator.h). The PC uses the same limits as the board.
@@ -113,21 +115,58 @@ def read_channel(buffer, offset, points):
 
 
 def find_start(buffer):
-    """Where the first packet starts: a scope packet (A5 5A) or a logic
-    packet (A5 5B), whichever comes first. -1 = none."""
-    found = [i for i in (buffer.find(START), buffer.find(LOGIC_START)) if i >= 0]
+    """Where the first packet starts: a scope packet (A5 5A), a logic
+    packet (A5 5B) or a record packet (A5 5C, timer mode), whichever comes
+    first. -1 = none."""
+    found = [i for i in (buffer.find(START), buffer.find(LOGIC_START),
+                         buffer.find(RECORD_START)) if i >= 0]
     return min(found) if found else -1
+
+
+def read_record(buffer, start):
+    """A record packet (timer mode, see send_record_packet in scope.c):
+    (packet dict, its size), or (None, size) if broken, or (None, 0) if
+    it is not complete yet."""
+    if len(buffer) - start < RECORD_HEADER + 2:
+        return None, 0
+    number, length, flags, rate_index, done = \
+        struct.unpack_from("<HHBBI", buffer, start + 2)
+    if length > 3000 or length % 3:         # nonsense: not a real packet
+        return None, 1
+    size = RECORD_HEADER + length + 2
+    if len(buffer) - start < size:
+        return None, 0
+    body = buffer[start + 2:start + size - 2]
+    checksum = buffer[start + size - 2] | (buffer[start + size - 1] << 8)
+    if sum(body) & 0xFFFF != checksum:
+        return None, 1
+    runs = bytes(buffer[start + RECORD_HEADER:start + size - 2])
+    return {"record": True, "logic": True, "number": number, "flags": flags,
+            "rate_index": rate_index, "done": done, "runs": runs}, size
 
 
 def read_packets(buffer):
     """Take all complete, good packets out of `buffer` (removing the bytes).
-    Each packet becomes a dict. packet["logic"] tells which kind it is."""
+    Each packet becomes a dict. packet["logic"] tells which kind it is
+    (packet["record"]: a timer-mode record packet)."""
     packets = []
     while True:
         start = find_start(buffer)
         if start < 0:
             del buffer[:-1]                 # keep a possible half start marker
             return packets
+        if len(buffer) - start < 2:
+            del buffer[:start]
+            return packets                  # wait for the rest
+        if buffer[start + 1] == RECORD_START[1]:
+            packet, size = read_record(buffer, start)
+            if size == 0:
+                del buffer[:start]
+                return packets              # wait for the rest
+            if packet is not None:
+                packets.append(packet)
+            del buffer[:start + size]       # (size 1 = broken: skip the A5)
+            continue
         logic = buffer[start + 1] == LOGIC_START[1]
         header = LOGIC_HEADER if logic else HEADER
         if len(buffer) - start < header:
@@ -439,7 +478,8 @@ class Window:
     ENTRY_TEXT = {"F": f"frequency in Hz ({GEN_MIN_HZ} .. {GEN_MAX_HZ})",
                   "A": f"amplitude in volts peak-to-peak (0 .. {GEN_MAX_V})",
                   "O": f"offset (middle level) in volts (0 .. {GEN_MAX_V})",
-                  "P": "CH2 phase in degrees (0 .. 359)"}
+                  "P": "CH2 phase in degrees (0 .. 359)",
+                  "H": f"recording time in seconds (timer mode, up to {logic_view.MAX_RECORD_S})"}
 
     def entry_key(self, event):
         what, text = self.entry
@@ -453,7 +493,10 @@ class Window:
                 value = float(text)
             except ValueError:
                 return                      # nothing (or nonsense) typed
-            if what == "F":
+            if what == "H":                   # timer mode (logic_view.py)
+                if value > 0:
+                    self.logic.start_recording(value)
+            elif what == "F":
                 freq = round(min(max(value, GEN_MIN_HZ), GEN_MAX_HZ))
                 self.change_generator(freq=freq)
             elif what == "P":                 # whole degrees, 0 .. 359
@@ -502,8 +545,13 @@ class Window:
         return GY + GH - volts / VOLTS_PER_DIV[self.vdiv_index] * DIV_Y
 
     def mouse(self, event):
+        if event.type == pygame.MOUSEWHEEL:   # the wheel: logic analyzer only
+            if self.logic_mode and self.drawing is None:
+                self.logic.wheel(event.y, pygame.mouse.get_pos())
+            return
         if event.type == pygame.MOUSEBUTTONUP:
             self.dragging = self.last_drawn = None
+            self.logic.mouse(event)         # (stops a logic drag too)
             return
         if event.type == pygame.MOUSEBUTTONDOWN and event.button != 1:
             return                          # left button only
@@ -519,7 +567,7 @@ class Window:
             self.draw_at(x, y)
             return
         if self.logic_mode:
-            self.logic.mouse(event)         # the logic analyzer's cursors
+            self.logic.mouse(event)         # the logic analyzer: cursors, pan, table
             return
         if self.cursor_mode == "off" or self.meter_mode:
             return
@@ -566,6 +614,7 @@ class Window:
                 ("Paused" if self.paused else "Pause", "Space", pygame.K_SPACE),
                 ("Screenshot", "F12", pygame.K_F12)])]
         if self.logic_mode:                 # the logic analyzer's own buttons
+            sections[0][1].append(self.logic.timer_button())  # (fills the free slot)
             sections += self.logic.buttons()
         else:
             sections += [
@@ -680,6 +729,8 @@ class Window:
             self.entry = (pygame.key.name(k).upper(), "")
         elif k == pygame.K_m:               # scope -> meter -> logic -> scope
             if self.logic_mode:
+                self.logic.cancel_recording()   # (timer mode: stop it)
+                self.logic.leave_timer_view()   # (and come back to live)
                 self.logic_mode = False
                 self.packet = None          # a logic packet has no scope samples
             elif self.meter_mode:
@@ -956,11 +1007,13 @@ class Window:
         rate = len(self.packet_times) / 2
         vdda = f"   VDDA {p['vdda']:.3f} V" if p else ""
         self.text(f"packets/s: {rate:.0f}{vdda}", x, y + 22, GREY, self.small)
-        y = self.draw_buttons(x, y + 46)
-        if self.logic_mode:                 # the wiring table instead of pins
-            self.logic.draw_wiring_table(x, y + 4)
+        if self.logic_mode:                 # the "Digital" tick boxes on top
+            y = self.draw_buttons(x, y + 92)
+            self.logic.draw_channel_boxes(x, GY + 44, 2 * BUTTON_W + BUTTON_GAP)
+            self.logic.draw_wiring_table(x, y)
             self.text(WARNING, GX, HEIGHT - 26, RED)
             return
+        y = self.draw_buttons(x, y + 46)
         pins = ["Pins: A0 = CH1, volts, ohms  A1 = CH2",
                 "D3 = freq. counter  A3 = continuity",
                 "A2 = gen. CH1      D12 = gen. CH2",
@@ -990,13 +1043,17 @@ class Window:
                         return
                     self.key(event)
                 if event.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP,
-                                  pygame.MOUSEMOTION):
+                                  pygame.MOUSEMOTION, pygame.MOUSEWHEEL):
                     self.mouse(event)
 
             buffer += self.link.read(self.link.in_waiting or 1)
             now = pygame.time.get_ticks()
             for packet in read_packets(buffer):
                 self.packet_times.append(now)
+                if packet.get("record"):    # timer mode (logic_view.py)
+                    if self.logic_mode:
+                        self.logic.record_packet(packet)
+                    continue
                 self.check_generator(packet)
                 self.logic.check(packet, self.logic_mode)   # logic mode on/off right?
                 if packet["logic"]:

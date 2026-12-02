@@ -14,12 +14,15 @@
  *   - 'G' + 12 bytes: new settings for one generator channel,
  *   - 'W' + 102 bytes: a new custom wave shape for one channel,
  *   - 'P' + 4 bytes: channel 2's phase and coupling,
- *   - 'L' + 6 bytes: logic analyzer settings (logic.c) and test traffic.
+ *   - 'L' + 6 bytes: logic analyzer settings (logic.c) and test traffic,
+ *   - 'R' + 5 bytes: timer mode, record the logic inputs for a while.
  * See HAL_UART_RxCpltCallback. Every "letter" message ends with a check
  * byte, so adding another one later is easy.
  *
  * In logic analyzer mode step 1 records the 8 logic inputs instead
  * (logic.c) and step 4 sends a "logic packet" (see send_logic_packet).
+ * After an 'R' message the board records for that long instead, and
+ * streams the recording in "record packets" (see send_record_packet).
  */
 #include "main.h"
 #include "scope.h"
@@ -68,8 +71,11 @@ static uint8_t gen_command[12];           /* the 12 bytes after a 'G' */
 static uint8_t shape_command[GEN_POINTS + 2];   /* the 102 bytes after a 'W' */
 static uint8_t phase_command[4];          /* the 4 bytes after a 'P' */
 static uint8_t logic_command[6];          /* the 6 bytes after an 'L' */
-static volatile uint8_t receiving;        /* 'G', 'W', 'P' or 'L' while receiving its bytes, else 0 */
+static uint8_t record_command[5];         /* the 5 bytes after an 'R' */
+static volatile uint8_t receiving;        /* 'G', 'W', 'P', 'L' or 'R' while receiving its bytes, else 0 */
 static volatile uint8_t logic_ready;      /* 1 = logic_command[] is complete */
+static volatile uint8_t record_ready;     /* 1 = record_command[] is complete */
+static uint32_t record_ms;                /* timer mode: record this long next */
 static volatile uint8_t gen_ready;        /* 1 = gen_command[] is complete */
 static volatile uint8_t shape_ready;      /* 1 = shape_command[] is complete */
 static volatile uint8_t phase_ready;      /* 1 = phase_command[] is complete */
@@ -111,6 +117,7 @@ void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
  *   'P'  phase in degrees (2)  coupled (1)  check
  *   'L'  logic mode on (1)  rate index (1)  trigger mode (1)
  *        trigger channel (1)  test traffic on (1)  check
+ *   'R'  record time in ms (4)  check   (0 = stop a recording)
  * check (1 byte) = the bytes between the letter and the check added up
  * (only the low 8 bits).
  * This runs in an interrupt, so it only stores the bytes. scope_run()
@@ -129,6 +136,8 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
     phase_ready = 1;        /* all bytes after 'P' have arrived */
   } else if (receiving == 'L') {
     logic_ready = 1;        /* all bytes after 'L' have arrived */
+  } else if (receiving == 'R') {
+    record_ready = 1;       /* all bytes after 'R' have arrived */
   } else if (rx_byte == 'G') {
     receiving = 'G';        /* receive the next 12 bytes into gen_command[] */
     HAL_UART_Receive_IT(huart, gen_command, sizeof(gen_command));
@@ -144,6 +153,10 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
   } else if (rx_byte == 'L') {
     receiving = 'L';        /* receive the next 6 bytes into logic_command[] */
     HAL_UART_Receive_IT(huart, logic_command, sizeof(logic_command));
+    return;
+  } else if (rx_byte == 'R') {
+    receiving = 'R';        /* receive the next 5 bytes into record_command[] */
+    HAL_UART_Receive_IT(huart, record_command, sizeof(record_command));
     return;
   } else if (rx_byte < RATE_COUNT) {
     rate_index = rx_byte;   /* the PC chose a new sample rate */
@@ -205,6 +218,12 @@ static void apply_commands(void)
     if (copy_and_check(c, logic_command, sizeof(logic_command))) {
       logic_set(c);
       testtraffic_enable(logic_settings()->test_on);
+    }
+  }
+  if (record_ready) {
+    record_ready = 0;
+    if (copy_and_check(c, record_command, sizeof(record_command))) {
+      record_ms = get32(c);   /* scope_run() starts the recording */
     }
   }
 }
@@ -322,6 +341,17 @@ static void read_frequency_counter(void)
  *  59  1 byte   rate index
  *  60  LOGIC_SAMPLES bytes: one sample each, bit n = input PCn
  *  end 2 bytes  checksum: sum of all bytes after the start marker
+ *
+ * Record packet (timer mode, see logic_record() in logic.c), a short
+ * header of its own:
+ *   0  2 bytes  start marker A5 5C
+ *   2  2 bytes  packet number: 0, 1, 2, ... (a gap = a lost packet)
+ *   4  2 bytes  number of bytes of runs that follow (a multiple of 3)
+ *   6  1 byte   flags: RECORD_LAST, RECORD_OVERFLOW, RECORD_STOPPED
+ *   7  1 byte   rate index
+ *   8  4 bytes  samples recorded so far
+ *  12  the runs: 3 bytes each = the 8 inputs + how many samples (2 bytes)
+ *  end 2 bytes  checksum: sum of all bytes after the start marker
  */
 static void put16(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; }
 static void put32(uint8_t *p, uint32_t v) { put16(p, v); put16(p + 2, v >> 16); }
@@ -421,6 +451,36 @@ static void send_logic_packet(uint32_t vdda_mv, uint8_t continuity)
   HAL_UART_Transmit(&huart2, checksum, sizeof(checksum), 100);
 }
 
+static void send_record_packet(const uint8_t *runs, uint16_t length,
+                               uint8_t flags, uint32_t done, uint16_t number)
+{
+  uint8_t header[12];
+  uint8_t checksum[2];
+
+  header[0] = 0xA5;
+  header[1] = 0x5C;
+  put16(header + 2, number);
+  put16(header + 4, length);
+  header[6] = flags;
+  header[7] = logic_settings()->rate_index;
+  put32(header + 8, done);
+  put16(checksum, sum_bytes(header + 2, sizeof(header) - 2)
+                  + sum_bytes(runs, length));
+
+  HAL_UART_Transmit(&huart2, header, sizeof(header), 100);
+  if (length > 0) {
+    HAL_UART_Transmit(&huart2, (uint8_t *)runs, length, 100);
+  }
+  HAL_UART_Transmit(&huart2, checksum, sizeof(checksum), 100);
+  HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);   /* blinks fast while recording */
+}
+
+/* A recording stops early when the PC sends new logic settings or 'R'. */
+static int record_stop(void)
+{
+  return logic_ready || record_ready;
+}
+
 /* ---------- the whole round ---------- */
 
 void scope_run(void)
@@ -428,6 +488,13 @@ void scope_run(void)
   apply_commands();         /* new generator settings or shape from the PC? */
   int logic_mode = logic_settings()->on;
   uint8_t index = rate_index;
+  if (logic_mode && record_ms > 0) {     /* timer mode: record, then go on */
+    uint32_t ms = record_ms;
+    record_ms = 0;
+    logic_record(ms, record_stop, send_record_packet);
+    return;
+  }
+  record_ms = 0;            /* (only in logic mode) */
   if (logic_mode) {
     if (!logic_capture(&logic_ready)) {
       return;               /* new logic settings arrived: start again */

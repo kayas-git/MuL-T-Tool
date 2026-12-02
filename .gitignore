@@ -11,3 +11,6 @@ __pycache__/
 
 # Screenshots taken with F12 in the window (docs/screenshot.png is kept)
 pc_app/screenshot.png
+
+# Decoded data saved with W in logic mode
+pc_app/captures/

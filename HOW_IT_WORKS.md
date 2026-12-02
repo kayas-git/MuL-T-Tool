@@ -522,9 +522,12 @@ exactly like real I2C and SPI.
 
 ### e) The decoders (`logic_decode.py`), simply
 
-First `levels(samples, ch)` turns the bytes into a list of 0/1 for one
-channel. Each decoder returns boxes (first sample, last sample, signal,
-text) that `logic_view.py` draws under the trace.
+First `trace(samples, ch)` turns the bytes into one channel's **edge
+list**: its level at sample 0, then the sample numbers where it changes
+(a `Trace`; `at(i)` gives the level at any sample with `bisect`). The
+decoders only walk through edges, so a long, quiet recording (timer mode)
+costs almost nothing. Each decoder returns boxes (first sample, last
+sample, signal, text) that `logic_view.py` draws under the trace.
 
 - **UART** (one wire, idle high). No clock: both sides agree on the baud
   rate, so one bit lasts `rate / baud` samples. A falling edge is the
@@ -551,11 +554,131 @@ only creates it, passes it keys, mouse events and packets in logic mode,
 and calls `draw()`. `prepare()` turns a new packet into traces and boxes at
 most 10 times a second (decoding 8192 samples takes a moment in Python).
 A trace is drawn edge by edge, not sample by sample, so zooming out over
-8192 samples stays fast. `wiring` maps each signal (UART, SCL, …) to a
+8192 samples stays fast. Each channel has its own colour (`CH_COLORS`, ch0
+… ch7), used for the trace, its name and the hover box. `wiring` maps each signal (UART, SCL, …) to a
 channel; I and J change it and the decoders run again at once. The trace
 names ("UART TX", "(unused)", …) and the wiring table in the right-hand
 panel (`draw_wiring_table()`, drawn there instead of the generator
 buttons) are both built from `wiring` every frame, so they always match.
+
+**Showing and hiding lanes.** `shown` holds one True/False per channel
+(the Digital boxes, `draw_channel_boxes()`; each box is just a button for
+its key 0 … 7). `lanes()` lists the shown channels top to bottom, and
+everything that needs a lane's position asks `lane_top(ch)` (where its
+lane starts) or `channel_at(y)` (which lane the mouse is in) instead of
+using `ch × lane height`, so hidden lanes simply drop out and the others
+move up. The lane height (`lane`) is the trace area divided by 8, or, with
+Fit rows (`fit`, Z) on, divided by the number of shown lanes. Inside a
+lane, `level_y(ch)` puts high a fixed `PAD_TOP` pixels under the lane's
+top (room for its name) and low a fixed `PAD_BOTTOM` pixels over its
+bottom (room for the decoded boxes), so a taller lane gives a taller
+trace instead of a small one floating in the middle. Decoding
+does not look at `shown` at all, so hidden channels are still decoded.
+
+**Where the screen is in the recording.** Three numbers decide it: the
+time/div, the sample rate and `pan` (how many samples we moved from the
+trigger). `sample_at(x)` turns a pixel into a sample number, `x_of(i)`
+does the opposite.
+- *Zoom around the mouse pointer* (`zoom(step, x)`): remember which sample
+  is under the pointer, change the time/div, then change `pan` so that
+  the same sample is under the pointer again.
+- *Drag to pan* (`mouse()`): on the button press we remember the mouse x
+  and `pan`. While the mouse moves by `dx` pixels, `pan = pan0 - dx ×
+  samples per pixel`, so the picture follows the mouse. If the press was
+  within 10 pixels of a cursor line, the cursor moves instead.
+
+**The data table** (`table_rows()`): the decoders already make boxes
+(start, end, signal, text) for the traces; the table just reads them back
+in time order. A UART box becomes one "byte" row (the character is added
+with `ascii_text()`), the I2C boxes become start / address / data / stop
+rows, and the SPI MOSI and MISO boxes that start on the same sample are
+joined into one row. The time of a row is `(sample - trigger sample) /
+sample rate`. Clicking a row calls `jump_to()`, which sets `pan` so that
+sample is in the middle of the screen. `export_csv()` writes the same
+rows with Python's `csv` module (so commas inside a text are handled).
+
+**Measurements** (`measure()`): from a channel's edge list we take the
+time between rising edges (periods), and how long each high and low part
+lasts. We use the **median** (the middle value after sorting), not the
+average: I2C or SPI clocks come in bursts, and the one long pause between
+two bursts would ruin an average, but not the median. Frequency =
+1 / period, duty cycle = high / period. With fewer than 2 rising edges
+there is no period, so the window shows "-".
+
+**Time ruler** (`draw_ruler()`): the grid lines are fixed to *time*, not
+to the screen. Time 0 is the trigger sample (`time_zero()`), or sample 0
+without a trigger. The step between lines is the time/div, which is
+already a 1-2-5 value, so about 10 lines are always visible. Line number
+`k` sits at sample `zero + k × step × rate`; we draw every `k` whose sample
+is between the first and the last sample on screen. When you pan or zoom,
+the same `k` lands at a new x, so the lines move with the traces. The
+label is `ruler_text()`: it picks the unit (s, ms, us, ns) that fits the
+step and adds a sign, e.g. `-20 us`, `0`, `+0.4 ms`.
+
+**Hover pop-up** (`hover_info()` and `draw_hover()`): the pointer's y tells
+us the channel (which lane), its x tells us the sample. In that channel's
+sorted edge list, `bisect` finds the last edge at or before the sample
+(`start`), and the next one (`end`), and the one after that (`after`).
+Then:
+
+- width = (end - start) / rate, the pulse the pointer is on,
+- period = (after - start) / rate: from one edge to the next edge going
+  the same way,
+- frequency = 1 / period, duty = high time / period (the high time is the
+  width if the pulse is high, otherwise period - width).
+
+If one of those edges doesn't exist (a flat line, or the recording starts
+or ends), the value stays `None` and the box shows "-". The window only
+reads the mouse position while drawing (`mouse_pos()`), and gives `None`
+while a button is held or something is being dragged, so the pop-up never
+gets in the way of panning, cursors or the table.
+
+### g) Timer mode (H): recording for seconds
+
+A normal capture fills 8192 bytes, then stops to send them. For a long
+recording without gaps (`logic_record()` in `logic.c`):
+
+**A ring.** The DMA is switched to *circular* mode: when it reaches the
+end of the 8192-byte buffer it simply starts again at the front, forever.
+A small interrupt (`lap_done()`) counts the laps, so `samples_written()`
+= laps × 8192 + where the DMA is now. The CPU follows behind it and reads
+each new byte once, before the DMA comes round again and overwrites it.
+
+**Run-length encoding (the squeezing).** 1 MS/s is 1 million bytes per
+second, but the USB link carries only about 425 000. Luckily a digital
+signal mostly stays the same. So instead of
+`5F 5F 5F 5F … (1234 times) 5D 5D 5D` the board sends "**runs**":
+`5F ×1234, 5D ×3`. Each run is 3 bytes: the 8 inputs, and how many samples
+they stayed like that (up to 65535; a longer quiet part is several runs).
+A whole second of silence at 1 MS/s is 16 runs = 48 bytes.
+
+**The record packet.** The runs go out in small packets (marker `A5 5C`,
+packet number, length, flags, rate index, samples done so far, the runs,
+a checksum), at least every 100 ms, even empty (so the PC knows the board
+is still alive). The packet size is chosen from the sample rate so that
+sending one never takes longer than the ring can wait. The last packet
+has the flag `RECORD_LAST`.
+
+**Overflow.** If the signals change too often, the runs pile up faster
+than the link can send them, and the DMA laps the CPU (overwrites bytes it
+hasn't read yet). `logic_record()` checks after each chunk whether the DMA
+is more than one buffer ahead; if so, it stops at once and sends the last
+packet with `RECORD_OVERFLOW`. The window then says "OVERFLOW … lower the
+sample rate" and shows only the part before the loss. At 10 MS/s even a
+quiet signal is too fast for the CPU, so the window allows timer mode up
+to 5 MS/s.
+
+**On the PC** (`record_packet()`): the packet number must be the next one,
+otherwise a packet was lost and the recording is cancelled. Each run is
+compared with the previous value with XOR (`new ^ old`): every 1 bit is a
+channel that changed, and that channel gets an edge at this sample number
+in its own `array` of edges. So the PC never stores the samples
+themselves, only the edges, and stops at 4 million edges to keep the memory
+sane. `finish_recording()` makes `Trace`s from the edges, picks a time/div
+that shows everything, and from there it is a normal capture: zoom, drag,
+decode, table, CSV, hover. Drawing looks up only the edges on the screen
+(`bisect`), and with more edges than pixels it draws one bar per pixel
+column, so 10 seconds draws as fast as 1 ms.
 
 ## Things we learned the hard way
 
